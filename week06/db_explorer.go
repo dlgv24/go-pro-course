@@ -3,23 +3,14 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 type CR map[string]any
-
-type ColumnType int
-
-const (
-	TypeUnknown ColumnType = iota
-	TypeString
-	TypeInt
-	TypeFloat
-)
 
 type DbExplorer struct {
 	conn   *sql.DB
@@ -27,41 +18,28 @@ type DbExplorer struct {
 	tables map[string]*Table
 }
 
-type Table struct {
-	columns     map[string]Column
-	PrimaryKeys []string
-}
-
-type Column struct {
-	name          string
-	typ           ColumnType
-	nullable      bool
-	primary       bool
-	autoIncrement bool
-}
-
 func NewDbExplorer(conn *sql.DB) (*DbExplorer, error) {
 	d := &DbExplorer{conn: conn, mux: http.NewServeMux(), tables: make(map[string]*Table)}
 
-	d.mux.HandleFunc("GET /", d.GetTables)
+	d.mux.HandleFunc("GET /{$}", d.GetTables)
 	d.mux.HandleFunc("GET /{table}", d.GetRows)
 	d.mux.HandleFunc("GET /{table}/{id}", d.GetRow)
-	d.mux.HandleFunc("PUT /{table}/", d.PutRow)
+	d.mux.HandleFunc("PUT /{table}", d.PutRow)
+	d.mux.HandleFunc("PUT /{table}/{$}", d.PutRow)
 	d.mux.HandleFunc("POST /{table}/{id}", d.PostRow)
 	d.mux.HandleFunc("DELETE /{table}/{id}", d.DeleteRow)
 
-	tables, err := getTableNames(conn)
-
+	names, err := getTableNames(conn)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, table := range tables {
-		tableInfo, err := getTableInfo(conn, table)
+	for _, name := range names {
+		table, err := getTableInfo(conn, name)
 		if err != nil {
 			return nil, err
 		}
-		d.tables[table] = tableInfo
+		d.tables[name] = table
 	}
 
 	return d, nil
@@ -72,417 +50,235 @@ func (d *DbExplorer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *DbExplorer) GetTables(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	tableNames := make([]string, 0)
-	for k := range d.tables {
-		tableNames = append(tableNames, k)
+	names := make([]string, 0, len(d.tables))
+	for name := range d.tables {
+		names = append(names, name)
 	}
-	sort.Strings(tableNames)
-
-	ans := CR{
-		"response": CR{
-			"tables": tableNames,
-		},
-	}
-
-	buf, _ := json.Marshal(ans)
-	w.Write(buf)
+	sort.Strings(names)
+	writeResponse(w, CR{"tables": names})
 }
 
 func (d *DbExplorer) GetRows(w http.ResponseWriter, r *http.Request) {
-	tableName := r.PathValue("table")
-
-	if err := d.checkTable(w, tableName); err != nil {
+	table := d.requestTable(w, r)
+	if table == nil {
 		return
 	}
 
-	limit := r.URL.Query().Get("limit")
-	offset := r.URL.Query().Get("offset")
+	params := r.URL.Query()
+	limit := paginationValue(params.Get("limit"), 5)
+	offset := paginationValue(params.Get("offset"), 0)
 
-	query := fmt.Sprintf("SELECT * FROM %s", tableName)
-
-	if limit != "" {
-		query = fmt.Sprintf("%s LIMIT %s", query, limit)
+	query := "SELECT * FROM " + quoteIdentifier(table.Name)
+	if len(table.PrimaryKeys) > 0 {
+		keys := make([]string, 0, len(table.PrimaryKeys))
+		for _, key := range table.PrimaryKeys {
+			keys = append(keys, quoteIdentifier(key))
+		}
+		query += " ORDER BY " + strings.Join(keys, ", ")
 	}
+	query += " LIMIT ? OFFSET ?"
 
-	if offset != "" {
-		query = fmt.Sprintf("%s OFFSET %s", query, offset)
-	}
-
-	rows, err := d.conn.Query(query)
+	rows, err := d.conn.QueryContext(r.Context(), query, limit, offset)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	defer rows.Close()
 
-	result := make([]CR, 0)
-
-	dest := make([]any, len(d.tables[tableName].columns))
-
-	table := d.tables[tableName]
-	for i, name := range table.columnOrder {
-		col := table.columns[name]
-		switch col.typ {
-		case TypeInt:
-			dest[i] = new(*int64)
-
-		case TypeFloat:
-			dest[i] = new(*float64)
-
-		case TypeString:
-			dest[i] = new(*string)
-
-		default:
-			dest[i] = new(any)
-		}
-	}
-
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-
-		record := make(CR)
-
-		for i, name := range table.columnOrder {
-			record[name] = extractValue(dest[i])
-		}
-
-		result = append(result, record)
-	}
-
-	if err := rows.Err(); err != nil {
+	records, err := table.scanRecords(rows)
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-
-	ans := CR{
-		"response": CR{
-			"records": result,
-		},
-	}
-
-	buf, _ := json.Marshal(ans)
-	w.WriteHeader(http.StatusOK)
-	w.Write(buf)
-
+	writeResponse(w, CR{"records": records})
 }
 
 func (d *DbExplorer) GetRow(w http.ResponseWriter, r *http.Request) {
-	tableName := r.PathValue("table")
-	id := r.PathValue("id")
-
-	if err := d.checkTable(w, tableName); err != nil {
+	table, key := d.requestRowTable(w, r)
+	if table == nil {
 		return
 	}
 
-	query := fmt.Sprintf("SELECT * FROM %s WHERE `id` = %s", tableName, id)
-	row := d.conn.QueryRow(query)
-	if row.Err() != nil {
-		w.WriteHeader(http.StatusOK)
-		buf, _ := json.Marshal(CR{"error": row.Err().Error()})
-		w.Write(buf)
+	query := fmt.Sprintf("SELECT * FROM %s WHERE %s = ?", quoteIdentifier(table.Name), quoteIdentifier(key))
+	rows, err := d.conn.QueryContext(r.Context(), query, table.Columns[key].lookupValue(r.PathValue("id")))
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	records, err := table.scanRecords(rows)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if len(records) == 0 {
+		writeError(w, http.StatusNotFound, "record not found")
 		return
 	}
 
-	table := d.tables[tableName]
+	writeResponse(w, CR{"record": records[0]})
+}
 
-	dest := make([]any, len(table.columns))
-
-	for i, name := range table.columnOrder {
-		col := table.columns[name]
-		switch col.typ {
-		case TypeInt:
-			dest[i] = new(*int64)
-
-		case TypeFloat:
-			dest[i] = new(*float64)
-
-		case TypeString:
-			dest[i] = new(*string)
-
-		default:
-			dest[i] = new(any)
-		}
+func (d *DbExplorer) PutRow(w http.ResponseWriter, r *http.Request) {
+	table, key := d.requestRowTable(w, r)
+	if table == nil {
+		return
 	}
 
-	if err := row.Scan(dest...); errors.Is(err, sql.ErrNoRows) {
-		w.WriteHeader(http.StatusNotFound)
-		buf, _ := json.Marshal(CR{"error": "record not found"})
-		w.Write(buf)
+	data, err := decodeRecord(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
-	} else if err != nil {
+	}
+
+	record, err := table.NewRecord(data)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	columns := make([]string, 0, len(record))
+	placeholders := make([]string, 0, len(record))
+	args := make([]any, 0, len(record))
+	for name, value := range record {
+		columns = append(columns, quoteIdentifier(name))
+		placeholders = append(placeholders, "?")
+		args = append(args, value)
+	}
+
+	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
+		quoteIdentifier(table.Name), strings.Join(columns, ", "), strings.Join(placeholders, ", "))
+	result, err := d.conn.ExecContext(r.Context(), query, args...)
+	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	record := make(CR)
-
-	for i, name := range table.columnOrder {
-		record[name] = extractValue(dest[i])
-	}
-
-	ans := CR{
-		"response": CR{
-			"record": record,
-		},
-	}
-
-	buf, _ := json.Marshal(ans)
-	w.WriteHeader(http.StatusOK)
-	w.Write(buf)
-}
-
-func (d *DbExplorer) PutRow(w http.ResponseWriter, r *http.Request) {
-	tableName := r.PathValue("table")
-
-	if err := d.checkTable(w, tableName); err != nil {
-		return
-	}
-
-	var data CR
-	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	if len(data) == 0 {
-		http.Error(w, "empty table", http.StatusBadRequest)
-		return
-	}
-
-	if err := checkSchema(d.tables[tableName].columns, data); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	keys := make([]string, 0)
-	values := make([]any, 0)
-	placeholders := make([]string, 0)
-
-	for key, value := range data {
-		if d.tables[tableName].columns[key].autoIncrement {
-			continue
+	id := record[key]
+	if id == nil {
+		id, err = result.LastInsertId()
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
 		}
-
-		keys = append(keys, "`"+key+"`")
-		values = append(values, value)
-		placeholders = append(placeholders, "?")
 	}
 
-	keysSQL := strings.Join(keys, ",")
-	valuesSQL := strings.Join(placeholders, ",")
-
-	query := fmt.Sprintf(
-		"INSERT INTO `%s` (%s) VALUES (%s)",
-		tableName, keysSQL, valuesSQL,
-	)
-
-	result, err := d.conn.ExecContext(r.Context(), query, values...)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	json.NewEncoder(w).Encode(CR{
-		"response": CR{
-			"id": id,
-		},
-	})
+	writeResponse(w, CR{key: id})
 }
 
 func (d *DbExplorer) PostRow(w http.ResponseWriter, r *http.Request) {
-	tableName := r.PathValue("table")
-	id := r.PathValue("id")
-
-	if err := d.checkTable(w, tableName); err != nil {
+	table, key := d.requestRowTable(w, r)
+	if table == nil {
 		return
 	}
 
-	var data CR
-	if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	data, err := decodeRecord(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if len(data) == 0 {
-		http.Error(w, "empty table", http.StatusBadRequest)
+	record, err := table.UpdateRecord(data)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(record) == 0 {
+		writeError(w, http.StatusBadRequest, "no fields to update")
 		return
 	}
 
-	if _, ok := data["id"]; len(data) == 1 && ok {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(CR{
-			"error": "field id have invalid type",
-		})
-		return
-	}
-
-	if err := checkSchema(d.tables[tableName].columns, data); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	var pairs []string
-	var args []any
-
-	for key, value := range data {
-		column, ok := d.tables[tableName].columns[key]
-
-		if !ok || column.autoIncrement {
-			continue
-		}
-
-		pairs = append(pairs, fmt.Sprintf("`%s` = ?",
-			strings.ReplaceAll(key, "`", "``")))
-
+	assignments := make([]string, 0, len(record))
+	args := make([]any, 0, len(record)+1)
+	for name, value := range record {
+		assignments = append(assignments, quoteIdentifier(name)+" = ?")
 		args = append(args, value)
 	}
+	args = append(args, table.Columns[key].lookupValue(r.PathValue("id")))
 
-	if len(pairs) == 0 {
-		http.Error(w, "Нет полей для обновления",
-			http.StatusBadRequest)
-		return
-	}
-
-	pairsSQL := strings.Join(pairs, ", ")
-
-	query := fmt.Sprintf(
-		"UPDATE `%s` SET %s WHERE `id` = ?",
-		strings.ReplaceAll(tableName, "`", "``"),
-		pairsSQL,
-	)
-
-	args = append(args, id)
-
-	_, err := d.conn.ExecContext(
-		r.Context(), query, args...,
-	)
-
-	if err != nil {
-		http.Error(w, err.Error(),
-			http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-
-	json.NewEncoder(w).Encode(CR{
-		"response": CR{
-			"updated": 1,
-		},
-	})
-
+	query := fmt.Sprintf("UPDATE %s SET %s WHERE %s = ?",
+		quoteIdentifier(table.Name), strings.Join(assignments, ", "), quoteIdentifier(key))
+	result, err := d.conn.ExecContext(r.Context(), query, args...)
+	writeAffectedRows(w, result, err, "updated")
 }
 
 func (d *DbExplorer) DeleteRow(w http.ResponseWriter, r *http.Request) {
-
-}
-
-func (d *DbExplorer) checkTable(w http.ResponseWriter, table string) error {
-	if _, ok := d.tables[table]; !ok {
-		w.WriteHeader(http.StatusNotFound)
-		buf, _ := json.Marshal(CR{"error": "unknown table"})
-		w.Write(buf)
-		return errors.New("unknown table")
+	table, key := d.requestRowTable(w, r)
+	if table == nil {
+		return
 	}
-	return nil
+
+	query := fmt.Sprintf("DELETE FROM %s WHERE %s = ?", quoteIdentifier(table.Name), quoteIdentifier(key))
+	result, err := d.conn.ExecContext(r.Context(), query, table.Columns[key].lookupValue(r.PathValue("id")))
+	writeAffectedRows(w, result, err, "deleted")
 }
 
-func checkSchema(cols map[string]Column, data CR) error {
-	for key := range data {
-		if _, ok := cols[key]; !ok {
-			return fmt.Errorf("column '%s' does not exist", key)
-		}
+func (d *DbExplorer) requestTable(w http.ResponseWriter, r *http.Request) *Table {
+	table := d.tables[r.PathValue("table")]
+	if table == nil {
+		writeError(w, http.StatusNotFound, "unknown table")
 	}
-	return nil
+	return table
 }
 
-func getTableNames(db *sql.DB) ([]string, error) {
-	rows, err := db.Query("SHOW TABLES")
-	if err != nil {
+func (d *DbExplorer) requestRowTable(w http.ResponseWriter, r *http.Request) (*Table, string) {
+	table := d.requestTable(w, r)
+	if table == nil {
+		return nil, ""
+	}
+	if len(table.PrimaryKeys) != 1 {
+		w.WriteHeader(http.StatusInternalServerError)
+		return nil, ""
+	}
+	return table, table.PrimaryKeys[0]
+}
+
+func paginationValue(raw string, fallback int) int {
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value < 0 {
+		return fallback
+	}
+	return int(value)
+}
+
+func decodeRecord(r *http.Request) (Record, error) {
+	decoder := json.NewDecoder(r.Body)
+	decoder.UseNumber()
+
+	var record Record
+	if err := decoder.Decode(&record); err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	tables := make([]string, 0)
-
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-
-		tables = append(tables, name)
+	if record == nil {
+		return nil, fmt.Errorf("expected a JSON object")
 	}
-
-	return tables, rows.Err()
+	return record, nil
 }
 
-func getTableInfo(db *sql.DB, name string) (*Table, error) {
-	query := fmt.Sprintf("SHOW COLUMNS FROM `%s`", name)
-
-	rows, err := db.Query(query)
+func writeAffectedRows(w http.ResponseWriter, result sql.Result, err error, field string) {
 	if err != nil {
-		return nil, err
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	}
-
-	table := &Table{
-		columns:     make(map[string]Column),
-		columnOrder: make([]string, 0),
+	count, err := result.RowsAffected()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
 	}
-
-	for rows.Next() {
-		var colName, typ, null, key, extra string
-		var ignored any
-		if err := rows.Scan(&colName, &typ, &null, &key, &ignored, &extra); err != nil {
-			return nil, err
-		}
-
-		column := Column{
-			name:          colName,
-			typ:           parseColumnType(typ),
-			nullable:      null == "YES",
-			primary:       strings.HasPrefix(key, "PRI"),
-			autoIncrement: extra == "auto_increment",
-		}
-		table.columns[colName] = column
-		table.columnOrder = append(table.columnOrder, colName)
-	}
-
-	return table, rows.Err()
+	writeResponse(w, CR{field: count})
 }
 
-func parseColumnType(typ string) ColumnType {
-	typ = strings.ToLower(typ)
-	baseTyp := strings.FieldsFunc(typ, func(r rune) bool {
-		return r == '(' || r == ' '
-	})
+func writeResponse(w http.ResponseWriter, response CR) {
+	writeJSON(w, http.StatusOK, CR{"response": response})
+}
 
-	if len(baseTyp) == 0 {
-		return TypeUnknown
-	}
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, CR{"error": message})
+}
 
-	switch baseTyp[0] {
-	case "int", "tinyint", "smallint", "mediumint", "bigint":
-		return TypeInt
-	case "float", "double", "decimal":
-		return TypeFloat
-	case "varchar", "char", "nvarchar", "nchar", "text", "tinytext", "mediumtext", "longtext":
-		return TypeString
-	}
-
-	return TypeUnknown
+func writeJSON(w http.ResponseWriter, status int, body CR) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(body)
 }
