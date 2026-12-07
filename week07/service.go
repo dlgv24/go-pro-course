@@ -4,12 +4,15 @@ import (
 	"context"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"encoding/json"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -19,16 +22,20 @@ func StartMyMicroservice(ctx context.Context, address string, acl string) error 
 		return err
 	}
 
-	_ = aclData
-
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return err
 	}
 
-	server := grpc.NewServer()
+	broker := NewEventBroker()
+
+	server := grpc.NewServer(
+		grpc.UnaryInterceptor(NewUnaryAccessInterceptor(aclData, broker.Publish)),
+		grpc.StreamInterceptor(NewStreamAccessInterceptor(aclData, broker.Publish)),
+	)
 
 	RegisterBizServer(server, MyBizServer{})
+	RegisterAdminServer(server, MyAdminServer{broker: broker})
 
 	childCtx, cancel := context.WithCancel(ctx)
 
@@ -130,9 +137,171 @@ func GetConsumer(ctx context.Context) (string, error) {
 	return consumers[0], nil
 }
 
-func NewAccessInterceptor(acl ACLInfo) grpc.UnaryServerInterceptor {
+func NewUnaryAccessInterceptor(acl ACLInfo, publish func(*Event)) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		consumer, err := GetConsumer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if ok := acl.CheckAccess(consumer, info.FullMethod); !ok {
+			return nil, status.Error(codes.Unauthenticated, "access denied")
+		}
 
+		event, err := NewEvent(ctx, info.FullMethod)
+		if err != nil {
+			return nil, err
+		}
+		publish(event)
+
+		return handler(ctx, req)
+	}
+}
+
+func NewStreamAccessInterceptor(acl ACLInfo, publish func(*Event)) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		consumer, err := GetConsumer(ss.Context())
+		if err != nil {
+			return err
+		}
+		if ok := acl.CheckAccess(consumer, info.FullMethod); !ok {
+			return status.Error(codes.Unauthenticated, "access denied")
+		}
+
+		event, err := NewEvent(ss.Context(), info.FullMethod)
+		if err != nil {
+			return err
+		}
+		publish(event)
+
+		return handler(srv, ss)
+	}
+}
+
+type MyAdminServer struct {
+	UnimplementedAdminServer
+	broker *EventBroker
+}
+
+func NewEvent(ctx context.Context, fullMethod string) (*Event, error) {
+	consumer, err := GetConsumer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "no peer metadata")
+	}
+	return &Event{
+		Timestamp: time.Now().Unix(),
+		Consumer:  consumer,
+		Method:    fullMethod,
+		Host:      p.Addr.String(),
+	}, nil
+}
+
+type EventBroker struct {
+	subs map[chan *Event]context.Context
+	mu   *sync.RWMutex
+}
+
+func NewEventBroker() *EventBroker {
+	return &EventBroker{
+		subs: make(map[chan *Event]context.Context),
+		mu:   &sync.RWMutex{},
+	}
+}
+
+func (e *EventBroker) Subscribe(ctx context.Context) chan *Event {
+	ch := make(chan *Event, 100)
+	e.mu.Lock()
+	e.subs[ch] = ctx
+	e.mu.Unlock()
+	return ch
+}
+
+func (e *EventBroker) Unsubscribe(ch chan *Event) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, ok := e.subs[ch]
+	if !ok {
+		return
+	}
+	delete(e.subs, ch)
+	close(ch)
+}
+
+func (e *EventBroker) Publish(event *Event) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for ch, ctx := range e.subs {
+		select {
+		case ch <- event:
+		case <-ctx.Done():
+		}
+	}
+}
+
+func (s MyAdminServer) Logging(req *Nothing, stream Admin_LoggingServer) error {
+	ctx := stream.Context()
+	childCtx, cancel := context.WithCancel(ctx)
+	ch := s.broker.Subscribe(childCtx)
+	defer func() {
+		cancel()
+		s.broker.Unsubscribe(ch)
+	}()
+	for {
+		select {
+		case <-childCtx.Done():
+			return childCtx.Err()
+		case event, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			if err := stream.Send(event); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s MyAdminServer) Statistics(req *StatInterval, stream Admin_StatisticsServer) error {
+	ctx := stream.Context()
+	childCtx, cancel := context.WithCancel(ctx)
+	ch := s.broker.Subscribe(childCtx)
+	defer func() {
+		cancel()
+		s.broker.Unsubscribe(ch)
+	}()
+
+	byMethod := make(map[string]uint64)
+	byConsumer := make(map[string]uint64)
+
+	ticker := time.NewTicker(time.Duration(req.IntervalSeconds) * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-childCtx.Done():
+			return childCtx.Err()
+		case event, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			byMethod[event.Method]++
+			byConsumer[event.Consumer]++
+
+		case <-ticker.C:
+			stat := &Stat{
+				Timestamp:  time.Now().Unix(),
+				ByMethod:   byMethod,
+				ByConsumer: byConsumer,
+			}
+			if err := stream.Send(stat); err != nil {
+				return err
+			}
+			byMethod = make(map[string]uint64)
+			byConsumer = make(map[string]uint64)
+		}
 	}
 }
 
